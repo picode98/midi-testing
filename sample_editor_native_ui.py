@@ -4,6 +4,8 @@ import queue
 import pathlib
 
 import numpy as np
+
+import dataclasses
 from enum import StrEnum
 
 from sample_editor_effect import EffectSettings, LoopedRegion, SampleEditorSnapshot, Modifier
@@ -19,6 +21,7 @@ class IncomingMessageType(StrEnum):
 class OutgoingMessageType(StrEnum):
     SET_PROJECT_FOLDER = 'set_project_folder'
     SET_EDIT_WINDOW = 'set_edit_window'
+    SET_EDIT_SAMPLES = 'set_edit_samples'
     SET_LOOP_REGIONS = 'set_loop_regions'
     SET_ACTIVE_SNAPSHOT = 'set_active_snapshot'
     SET_PROJECT_SETTING_VALUE = 'set_project_setting_value'
@@ -45,14 +48,16 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
     import wx.lib.scrolledpanel
 
     from matplotlib.figure import Figure
+    from matplotlib.axes import Axes
 
 
     # Implement the default Matplotlib key bindings.
-    from matplotlib.backend_bases import key_press_handler
+    from matplotlib.backend_bases import key_press_handler, _Mode, MouseButton
     from matplotlib.backends.backend_wxagg import (FigureCanvasWxAgg, NavigationToolbar2WxAgg)
 
     ActiveItemChangedEvent, EVT_ACTIVE_ITEM_CHANGED = wx.lib.newevent.NewEvent()
     AxesMovedEvent, EVT_AXES_MOVED = wx.lib.newevent.NewEvent()
+    GraphSelectionEvent, EVT_GRAPH_SELECTED = wx.lib.newevent.NewEvent()
 
     class FigureCanvasWithAxesMovedHook(FigureCanvasWxAgg):
         def __init__(self, *args, **kwargs):
@@ -72,6 +77,172 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
                     self.existing_y_lim = new_ylim
 
                     wx.PostEvent(self.GetEventHandler(), AxesMovedEvent())
+
+    @dataclasses.dataclass
+    class SelectInfo:
+        start_xy: Tuple[float, float]
+        start_data: Tuple[float, float]
+        cid: int
+        axes: List[Axes]
+
+
+    class SampleEditorToolbar(NavigationToolbar2WxAgg):
+        SELECT = 'select'
+
+        toolitems = (
+            ('Home', 'Reset view to full sample', 'home', 'home'),
+            ('Back', 'Back to previous view', 'back', 'back'),
+            ('Forward', 'Forward to next view', 'forward', 'forward'),
+            (None, None, None, None),
+            ('Pan',
+                'Left button pans, Right button zooms\n'
+                'x/y fixes axis, CTRL fixes aspect',
+                'move', 'pan'),
+            ('Zoom', 'Zoom to rectangle\nx/y fixes axis', 'zoom_to_rect', 'zoom'),
+            ('Select', 'Select points to edit', 'zoom_to_rect', 'select'),
+            # ('Subplots', 'Configure subplots', 'subplots', 'configure_subplots')
+        )
+
+        def __init__(self, canvas, coordinates=True, *, style=wx.TB_BOTTOM):
+            super().__init__(canvas, coordinates, style=style)
+            self.home_xlim = None
+            self.home_ylim = None
+
+            self._select_info = None
+            self._selection_masks = None
+
+        def home(self, *args) -> None:
+            if self.home_xlim is not None and self.home_ylim is not None:
+                axes = self.canvas.figure.gca()
+
+                axes.set_xlim(self.home_xlim)
+                axes.set_ylim(self.home_ylim)
+
+                self.push_current()
+                self._update_view()
+
+        def _zoom_pan_handler(self, event):
+            if self.mode == _Mode.PAN:
+                if event.name == "button_press_event":
+                    self.press_pan(event)
+                elif event.name == "button_release_event":
+                    self.release_pan(event)
+            if self.mode == _Mode.ZOOM:
+                if event.name == "button_press_event":
+                    self.press_zoom(event)
+                elif event.name == "button_release_event":
+                    self.release_zoom(event)
+            if self.mode == SampleEditorToolbar.SELECT:
+                if event.name == "button_press_event":
+                    self.press_select(event)
+                elif event.name == "button_release_event":
+                    self.release_select(event)
+
+        def select(self, *args):
+            if not self.canvas.widgetlock.available(self):
+                self.set_message("select unavailable")
+                return
+            """Toggle selection mode."""
+            if self.mode == SampleEditorToolbar.SELECT:
+                self.mode = _Mode.NONE
+                self.canvas.widgetlock.release(self)
+            else:
+                self.mode = SampleEditorToolbar.SELECT
+                self.canvas.widgetlock(self)
+            for a in self.canvas.figure.get_axes():
+                a.set_navigate_mode('SELECT' if self.mode == SampleEditorToolbar.SELECT else None)
+
+        def press_select(self, event):
+            """Callback for mouse button press in zoom to rect mode."""
+            print(f'press_select({event})')
+
+            if (event.button not in [MouseButton.LEFT, MouseButton.RIGHT]
+                    or event.x is None or event.y is None):
+                return
+    
+            axes = self._start_event_axes_interaction(event, method="zoom")
+            if not axes:
+                return
+    
+            id_select = self.canvas.mpl_connect(
+                "motion_notify_event", self.drag_select)
+
+            self._select_info = SelectInfo(start_xy=(event.x, event.y), start_data=(event.xdata.item(), event.ydata.item()), axes=axes, cid=id_select)
+
+        def drag_select(self, event):
+            """Callback for dragging in select mode."""
+            print(f'drag_select({event})')
+
+            start_xy = self._select_info.start_xy
+            ax = self._select_info.axes[0]
+            (x1, y1), (x2, y2) = np.clip(
+                [start_xy, [event.x, event.y]], ax.bbox.min, ax.bbox.max)
+    
+            self.draw_rubberband(event, x1, y1, x2, y2)
+
+        def clear_selection(self, axes: Axes):
+            self._selection_masks = None
+            self.draw_selection(axes)
+
+        def draw_selection(self, axes: Axes):
+            selected_x_data = []
+            selected_y_data = []
+            selection_line = None
+
+            mask_idx = 0
+            for line in axes.get_lines():
+                if line.get_gid() == '_selection_line':
+                    selection_line = line
+                elif self._selection_masks is not None and mask_idx < len(self._selection_masks):
+                    x_data, y_data = line.get_data()
+                    selection_mask = self._selection_masks[mask_idx]
+                    selected_x_data.append(x_data[selection_mask])
+                    selected_y_data.append(y_data[selection_mask])
+                    mask_idx += 1
+
+            
+            combined_x_data = np.concatenate(selected_x_data) if len(selected_x_data) >= 1 else np.array([])
+            combined_y_data = np.concatenate(selected_y_data) if len(selected_y_data) >= 1 else np.array([])
+
+            if selection_line is None:
+                selection_line = axes.plot(combined_x_data, combined_y_data)[0]
+                selection_line.set_gid('_selection_line')
+            else:
+                selection_line.set_data(combined_x_data, combined_y_data)
+
+            self.canvas.draw()
+
+            return combined_x_data, combined_y_data
+
+        def release_select(self, event):
+            """Callback for mouse button release in select mode."""
+            print(f'release_select({event})')
+
+            if self._select_info is None:
+                return
+
+            # We don't check the event button here, so that zooms can be cancelled
+            # by (pressing and) releasing another mouse button.
+            self.canvas.mpl_disconnect(self._select_info.cid)
+            self.remove_rubberband()
+
+            axes = self._select_info.axes[0]
+            start_x, start_y = self._select_info.start_data
+            release_x_data, release_y_data = axes.transData.inverted().transform((event.x, event.y))
+            release_x_data = np.clip(release_x_data, *axes.get_xlim()).item()
+            release_y_data = np.clip(release_y_data, *axes.get_ylim()).item()
+            x_bounds, y_bounds = (min(start_x, release_x_data), max(start_x, release_x_data)), (min(start_y, release_y_data), max(start_y, release_y_data))
+
+            self._selection_masks = []
+            for line in axes.get_lines():
+                if line.get_gid() != '_selection_line':
+                    x_data, y_data = line.get_data()
+                    selection_mask = (x_data >= x_bounds[0]) & (x_data <= x_bounds[1]) & (y_data >= y_bounds[0]) & (y_data <= y_bounds[1])
+                    self._selection_masks.append(selection_mask)
+
+            combined_x_data, combined_y_data = self.draw_selection(axes)
+
+            wx.PostEvent(self.GetEventHandler(), GraphSelectionEvent(x_bounds=x_bounds, y_bounds=y_bounds, masks=self._selection_masks, x_data=combined_x_data, y_data=combined_y_data))
 
     class SVGButton(wx.Button):
         def __init__(self, parent: wx.Window, id: int, label: str, svg_filepath: pathlib.Path) -> None:
@@ -230,7 +401,7 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
             self.sample_view_page_container.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_sample_view_page_changed)
             self.primary_sample_page = wx.NotebookPage(self.sample_view_page_container, wx.ID_ANY)
 
-            self.modifier_sample_pages: Dict[str, Tuple[wx.NotebookPage, int]] = dict()
+            self.modifier_sample_pages: Dict[str, Tuple[wx.NotebookPage, int, FigureCanvasWxAgg, SampleEditorToolbar, wx.StaticText]] = dict()
 
             wave_graph = Figure(figsize=(5, 4), dpi=100)
 
@@ -239,6 +410,7 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
 
             # pack_toolbar=False will make it easier to use a layout manager later on.
             self.active_wave_toolbar = SampleEditorToolbar(self.active_wave_graph)
+            self.active_wave_toolbar.Bind(EVT_GRAPH_SELECTED, lambda event: self._on_sample_selection_changed(event, None))
             self.active_wave_toolbar.update()
 
             self.active_wave_last_drawn_num_wavelengths = None
@@ -404,6 +576,9 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
             self.wave_axes.set_xticks(np.linspace(0, len(sample), num_wavelengths + 1), [str(x) for x in range(num_wavelengths + 1)])
             self.wave_axes.grid(visible=True, which='major', axis='x')
 
+            self.active_wave_toolbar.home_xlim = (0.0, float(len(sample)))
+            self.active_wave_toolbar.home_ylim = (-1.0, 1.0)
+
             selected_node = False
             sample_resolution = len(sample) / num_wavelengths
             def _plot_loop(loop: LoopedRegion, global_start: float, parent_length: float, tree_view_node: wx.dataview.DataViewItem, selection_path: List[int]):
@@ -460,6 +635,7 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
             #     self.active_wave_last_drawn_sample_length = len(sample)
 
             # self.wave_artist.set_ydata(sample)
+            self.active_wave_toolbar.draw_selection(self.wave_axes)
             self.active_wave_graph.draw()
 
             self.active_wave_num_wavelengths_text.SetLabelText(str(num_wavelengths) + (' wavelengths' if num_wavelengths != 1 else ' wavelength'))
@@ -472,7 +648,6 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
                 self.sample_view_page_container.AddPage(graph_page, page_name)
 
                 page_idx = len(self.modifier_sample_pages) + 1
-                self.modifier_sample_pages[page_name] = graph_page, page_idx
 
                 modifier_page_sizer = wx.BoxSizer(orient=wx.VERTICAL)
 
@@ -487,7 +662,8 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
                 canvas.Bind(EVT_AXES_MOVED, _on_axes_moved)
 
                 modifier_page_sizer.Add(canvas, wx.SizerFlags(proportion=1).Expand())
-                wave_toolbar = NavigationToolbar2WxAgg(canvas)
+                wave_toolbar = SampleEditorToolbar(canvas)
+                wave_toolbar.Bind(EVT_GRAPH_SELECTED, lambda event: self._on_sample_selection_changed(event, modifier_idx))
                 wave_toolbar.update()
 
                 bottom_toolbar_sizer = wx.BoxSizer(orient=wx.HORIZONTAL)
@@ -506,9 +682,10 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
 
                 axes = wave_graph.gca()
                 axes.plot(np.arange(1, len(values) + 1) / sample_rate, values)
+
+                self.modifier_sample_pages[page_name] = graph_page, page_idx, canvas, wave_toolbar, sample_length_text
             else:
-                graph_page, page_idx = self.modifier_sample_pages[page_name]
-                canvas = graph_page.GetChildren()[0]
+                graph_page, page_idx, canvas, wave_toolbar, sample_length_text = self.modifier_sample_pages[page_name]
                 axes = canvas.figure.gca()
                 previous_x_min, previous_x_max = axes.get_xbound()
                 previous_y_min, previous_y_max = axes.get_ybound()
@@ -519,9 +696,11 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
                 axes.set_xbound(previous_x_min, previous_x_max)
                 axes.set_ybound(previous_y_min, previous_y_max)
 
-                button_text: wx.StaticText = graph_page.GetChildren()[2]
-                button_text.SetLabelText(f'{values.shape[0] / sample_rate:.2f} seconds')
+                sample_length_text.SetLabelText(f'{values.shape[0] / sample_rate:.2f} seconds')
 
+            wave_toolbar.home_xlim = (0.0, (values.shape[0] + 1) / sample_rate)
+            wave_toolbar.home_ylim = (np.min(values), np.max(values))
+            wave_toolbar.draw_selection(axes)
             canvas.draw()
 
         def _on_project_load(self, project_path: Optional[pathlib.Path], project_samples: List[SampleEditorSnapshot], project_effect_settings: Dict[str, Dict[str, int | float | str]]):
@@ -531,10 +710,17 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
 
             self.main_window.SetLabel('Sample Editor: ' + (str(self.project_path) if self.project_path is not None else 'Unsaved'))
 
+            if self.wave_axes is not None:
+                self.active_wave_toolbar.clear_selection(self.wave_axes)
+            
             self._plot_sample(self.sample_snapshots[self.active_snapshot_index].sample_file.values, self.sample_snapshots[self.active_snapshot_index].num_wavelengths, self.sample_snapshots[self.active_snapshot_index].loop_tree)
 
             for i, modifier in enumerate(self.sample_snapshots[self.active_snapshot_index].fd_modifiers + self.sample_snapshots[self.active_snapshot_index].td_modifiers):
-                self._plot_modifier_sample(type(modifier).__name__, i, modifier.value_buffer.values, 44100)  # TODO: fix project sample rate handling
+                page_name = type(modifier).__name__
+                if page_name in self.modifier_sample_pages:
+                    self.modifier_sample_pages[page_name][3].clear_selection(self.modifier_sample_pages[page_name][2].figure.gca())
+
+                self._plot_modifier_sample(page_name, i, modifier.value_buffer.values, 44100)  # TODO: fix project sample rate handling
 
             self.history_view.clear_entries()
             for snapshot in self.sample_snapshots:
@@ -654,6 +840,10 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
 
             if len(last_effect_name) > 0:
                 self.effect_settings_container.SetSelection(self.effect_page_indices[last_effect_name])
+
+        def _on_sample_selection_changed(self, event: 'GraphSelectionEvent', modifier_idx: Optional[int]):
+            print(f'Sample selection for modifier {modifier_idx}: {event}')
+            ui_process_send_queue.put_nowait((OutgoingMessageType.SET_EDIT_SAMPLES, modifier_idx, (event.masks[0] if len(event.x_data) >= 1 else None)))
 
         def _on_recording_state_update(self, recording_active: bool, recording_paused: bool, elapsed_time: Optional[float]):
             if recording_active:

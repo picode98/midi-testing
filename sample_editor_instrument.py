@@ -43,6 +43,32 @@ def square_waveform(num_wavelengths: float, num_samples: int, duty_cycle: float)
 
     return sawtooth_wave
 
+# Outside-feathering version:
+# def boolean_mask_feather(data: np.ndarray, radius: float):
+#     add_mask = data
+#     int_result = data.astype(np.int64)
+#     num_iter = int(radius)
+#     for _ in range(num_iter):
+#        add_mask = add_mask | np.roll(add_mask, (-1,)) | np.roll(add_mask, (1,))
+#        int_result += add_mask
+
+#     result = (int_result - (num_iter + 1)) / radius + 1.0
+#     result[result < 0.0] = 0.0
+#     return result
+
+def boolean_mask_feather(data: np.ndarray, radius: float):
+    add_mask = data
+    int_result = data.astype(np.int64)
+    num_iter = int(radius)
+    for _ in range(num_iter):
+        add_mask = add_mask & np.roll(add_mask, (-1,)) & np.roll(add_mask, (1,))
+        int_result += add_mask
+
+    result = int_result / radius
+    result[result > 1.0] = 1.0
+    return result
+
+
 # @Fadeable
 # class SampleRepeatingOsc(CustomOsc):
 #     def __init__(self, sample_buf: np.ndarray, num_wavelengths: int, looped_regions: List[LoopedRegion], frequency: float, amplitude: float, sample_rate=44100):
@@ -218,9 +244,9 @@ class TremoloEffect(SampleEffect):
         super().__init__()
         self.wavelength = wavelength
 
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        multipliers = np.sin(2.0 * np.pi * np.arange(len(sample_slice)) / (self.wavelength * resolution)) * (0.002 * magnitude) + (1.0 - (0.002 * magnitude))
-        sample_slice *= multipliers
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        multipliers = np.sin(2.0 * np.pi * np.arange(len(sample)) / (self.wavelength * resolution)) * (0.002 * magnitude) + (1.0 - (0.002 * magnitude))
+        sample *= multipliers
 
     def get_settings(self):
         return {**super().get_settings(), 'wavelength': EffectSettings('Wavelength', float, 0.0, None)}
@@ -230,41 +256,41 @@ class VibratoEffect(SampleEffect):
         super().__init__()
         self.wavelength = wavelength
 
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        base_indices = np.arange(len(sample_slice))
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        base_indices = np.arange(len(sample))
         sampling_indices = base_indices + (magnitude / 10.0) * np.sin(2.0 * np.pi * base_indices / (self.wavelength * resolution))
-        sample_slice[:] = np.interp(sampling_indices, base_indices, sample_slice)
+        sample[:] = np.interp(sampling_indices, base_indices, sample)
 
     def get_settings(self):
         return {**super().get_settings(), 'wavelength': EffectSettings('Wavelength', float, 0.0, None)}
 
 class PowerFadeEffect(SampleEffect):
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        sample_slice[:] = (np.absolute(sample_slice) ** (1.0 + magnitude / 100.0)) * np.sign(sample_slice)
-        print(sample_slice[:10])
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        sample[:] = (np.absolute(sample) ** (1.0 + magnitude / 100.0)) * np.sign(sample)
+        print(sample[:10])
 
 class PowerStrengthenEffect(SampleEffect):
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        sample_slice[:] = (np.absolute(sample_slice) ** (1.0 - magnitude / 100.0)) * np.sign(sample_slice)
-        print(sample_slice[:10])
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        sample[:] = (np.absolute(sample) ** (1.0 - magnitude / 100.0)) * np.sign(sample)
+        print(sample[:10])
 
 class SimpleDistortEffect(SampleEffect):
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        max_threshold = np.max(sample_slice)
-        min_threshold = np.min(sample_slice)
-        sample_slice *= (1.0 + magnitude / 1000.0)
-        sample_slice[sample_slice >= max_threshold] = max_threshold
-        sample_slice[sample_slice <= min_threshold] = min_threshold
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        max_threshold = np.max(sample)
+        min_threshold = np.min(sample)
+        sample *= (1.0 + magnitude / 1000.0)
+        sample[sample >= max_threshold] = max_threshold
+        sample[sample <= min_threshold] = min_threshold
 
 class FractionalWavelengthEffect(SampleEffect):
     def __init__(self, multiple: int):
         super().__init__()
         self.multiple = multiple
 
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        interpolated = np.interp(np.linspace(0, len(sample_slice), len(sample_slice) * self.multiple, endpoint=False), np.arange(len(sample_slice)), sample_slice)
-        for i in range(0, len(interpolated), len(sample_slice)):
-            sample_slice += interpolated[i:i + len(sample_slice)] * magnitude / 100.0
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        interpolated = np.interp(np.linspace(0, len(sample), len(sample) * self.multiple, endpoint=False), np.arange(len(sample)), sample)
+        for i in range(0, len(interpolated), len(sample)):
+            sample += interpolated[i:i + len(sample)] * magnitude / 100.0
 
     def get_settings(self):
         return {**super().get_settings(), 'multiple': EffectSettings('Wavelength multiple', int, 2, 20)}
@@ -274,12 +300,12 @@ class SmoothingEffect(SampleEffect):
         super().__init__()
         self.window_size = window_size
 
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        smoothing_term = sample_slice * magnitude / (100.0 * self.window_size)
-        sample_slice *= 1.0 - magnitude / 100.0
-        idx_range = np.arange(sample_slice.shape[0])
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        smoothing_term = sample * magnitude / (100.0 * self.window_size)
+        sample *= 1.0 - magnitude / 100.0
+        idx_range = np.arange(sample.shape[0])
         for i in range(1, self.window_size + 1):
-            sample_slice += smoothing_term[(idx_range + i * 5) % sample_slice.shape[0]]
+            sample += smoothing_term[(idx_range + i * 5) % sample.shape[0]]
 
     def get_settings(self):
         return {**super().get_settings(), 'window_size': EffectSettings('Window size', int, 0, 100)}
@@ -289,27 +315,27 @@ class QuantizeEffect(SampleEffect):
         super().__init__()
         self.factor = factor
 
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        rounded_values = np.round(sample_slice * self.factor) / self.factor
-        sample_slice -= (sample_slice - rounded_values) * (magnitude / 100.0)
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        rounded_values = np.round(sample * self.factor) / self.factor
+        sample -= (sample - rounded_values) * (magnitude / 100.0)
 
     def get_settings(self):
         return {**super().get_settings(), 'factor': EffectSettings('Quantization factor', float, 1.0, None)}
 
 class NoiseEffect(SampleEffect):
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        sample_slice += (magnitude / 100.0) * (np.random.random(len(sample_slice)) - 0.5)
-        sample_slice[:] = np.clip(sample_slice, -1.0, 1.0)
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        sample += (magnitude / 100.0) * (np.random.random(len(sample)) - 0.5)
+        sample[:] = np.clip(sample, -1.0, 1.0)
 
 class SilenceEffect(SampleEffect):
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        sample_slice[:] = np.maximum(np.abs(sample_slice) - (magnitude / 100.0), 0.0) * np.sign(sample_slice)
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        sample[:] = np.maximum(np.abs(sample) - (magnitude / 100.0), 0.0) * np.sign(sample)
 
 class NonDistortingAmplifyEffect(SampleEffect):
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        max_magnitude = np.max(np.abs(sample_slice))
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        max_magnitude = np.max(np.abs(sample))
         if max_magnitude > 0.0:
-            sample_slice *= min(1.0 + magnitude / 100.0, 1.0 / max_magnitude)
+            sample *= min(1.0 + magnitude / 100.0, 1.0 / max_magnitude)
 
 class MixWithStaticSampleEffect(SampleEffect):
     def __init__(self):
@@ -321,12 +347,12 @@ class MixWithStaticSampleEffect(SampleEffect):
     def generate_sample(self, length: int, num_wavelengths: float) -> np.ndarray:
         return NotImplemented
 
-    def apply_step(self, sample_slice: np.ndarray, slice_offset: int, resolution: int, magnitude: float):
-        if self.mix_sample is None or len(self.mix_sample) < slice_offset + len(sample_slice) or self.frequency_multiple != self._cached_frequency_multiple:
-            self.mix_sample = self.generate_sample(slice_offset + len(sample_slice), self.frequency_multiple * (slice_offset + len(sample_slice)) / resolution)
+    def apply_step(self, sample: np.ndarray, resolution: int, magnitude: float):
+        if self.mix_sample is None or len(self.mix_sample) <  len(sample) or self.frequency_multiple != self._cached_frequency_multiple:
+            self.mix_sample = self.generate_sample(len(sample), self.frequency_multiple * len(sample) / resolution)
             self._cached_frequency_multiple = self.frequency_multiple
         
-        sample_slice[:] = sample_slice * (1.0 - magnitude / 100.0) + self.mix_sample[slice_offset:slice_offset + len(sample_slice)] * (magnitude / 100.0)
+        sample[:] = sample * (1.0 - magnitude / 100.0) + self.mix_sample[:len(sample)] * (magnitude / 100.0)
 
     def get_settings(self):
         return {**super().get_settings(), 'frequency_multiple': EffectSettings('Frequency multiple', float, 0.0, None)}
@@ -364,6 +390,8 @@ class MixWithSquareWaveEffect(MixWithStaticSampleEffect):
 @dataclasses.dataclass
 class SampleEditorProjectSettings(dataclasses_json.DataClassJsonMixin):
     enable_auto_loop_regions: Optional[bool] = None
+    edit_region_feather_size: Optional[float] = None
+
     snapshots: List[SampleEditorSnapshot] = dataclasses.field(default_factory=lambda: [])
     effect_setting_values: Dict[str, Dict[str, int | float | str]] = dataclasses.field(default_factory=lambda: dict())
 
@@ -438,12 +466,14 @@ class SampleEditorSynth(CustomSynth):
         super().__init__(output=sd.OutputStream(device=0, samplerate=44100, latency=0.05))
         self.master_sample = np.sin(np.linspace(0.0, num_wavelengths * (2.0 * pi), num_wavelengths * sample_resolution))
         self.master_sample_wavelengths = num_wavelengths
+        self.master_sample_edit_mask: Optional[np.ndarray] = None
         self.loop_region_tree = LoopedRegion(None, None, None, [])
         self.sample_resolution = sample_resolution
         self.effect_map = effect_map
         self.fd_modifiers = [FrequencyModulator(SnapshotExternalWAVFile('', np.sin(np.linspace(0.0, 1.0 * (2.0 * pi), 22050, endpoint=False))))]
         self.td_modifiers = [AmplitudeModulator(SnapshotExternalWAVFile('', np.full((22050,), 0.0, dtype=np.float64)))]
         self.editing_modifier_index: Optional[int] = None
+        self.modifier_sample_edit_masks: List[Optional[np.ndarray]] = [None] * (len(self.fd_modifiers) + len(self.td_modifiers))
         self.applying_effects = False
         self.current_effects: OrderedDict[int, Tuple[SampleEffect, float]] = OrderedDict()
         self.effects_since_last_checkpoint: List[SampleEffect] = []
@@ -476,18 +506,24 @@ class SampleEditorSynth(CustomSynth):
 
     def update_output(self):
         editing_sample = self.master_sample if self.editing_modifier_index is None else (self.fd_modifiers + self.td_modifiers)[self.editing_modifier_index].value_buffer.values
+        editing_mask = self.master_sample_edit_mask if self.editing_modifier_index is None else self.modifier_sample_edit_masks[self.editing_modifier_index]
         for effect, magnitude in self.current_effects.values():
-            if self.effect_feather_size is not None and (self.edit_min_sample > 0 or self.edit_max_sample < len(editing_sample)):
-                begin_slice = slice(self.edit_min_sample, self.edit_min_sample + self.effect_feather_size)
-                end_slice = slice(self.edit_max_sample - self.effect_feather_size, self.edit_max_sample)
-                feather_start_region = editing_sample[begin_slice].copy()
-                feather_stop_region =  editing_sample[end_slice].copy()
+            # if self.effect_feather_size is not None and (self.edit_min_sample > 0 or self.edit_max_sample < len(editing_sample)):
+            #     begin_slice = slice(self.edit_min_sample, self.edit_min_sample + self.effect_feather_size)
+            #     end_slice = slice(self.edit_max_sample - self.effect_feather_size, self.edit_max_sample)
+            #     feather_start_region = editing_sample[begin_slice].copy()
+            #     feather_stop_region =  editing_sample[end_slice].copy()
+            if editing_mask is not None:
+                original_sample = editing_sample.copy()
 
-            effect.apply_step(editing_sample[self.edit_min_sample:self.edit_max_sample], self.edit_min_sample, self.sample_resolution, magnitude * effect.sensitivity)
+            effect.apply_step(editing_sample, self.sample_resolution, magnitude * effect.sensitivity)
 
-            if self.effect_feather_size is not None and (self.edit_min_sample > 0 or self.edit_max_sample < len(editing_sample)):
-                editing_sample[begin_slice] = editing_sample[begin_slice] * self.effect_feather_ramp + (1.0 - self.effect_feather_ramp) * feather_start_region
-                editing_sample[end_slice] = editing_sample[end_slice] * self.effect_feather_ramp[::-1] + (1.0 - self.effect_feather_ramp[::-1]) * feather_stop_region
+            if editing_mask is not None:
+                editing_sample[:] = editing_sample * editing_mask + original_sample * (1.0 - editing_mask)
+
+            # if self.effect_feather_size is not None and (self.edit_min_sample > 0 or self.edit_max_sample < len(editing_sample)):
+            #     editing_sample[begin_slice] = editing_sample[begin_slice] * self.effect_feather_ramp + (1.0 - self.effect_feather_ramp) * feather_start_region
+            #     editing_sample[end_slice] = editing_sample[end_slice] * self.effect_feather_ramp[::-1] + (1.0 - self.effect_feather_ramp[::-1]) * feather_stop_region
 
         if self.editing_modifier_index is None:
             max_val = np.max(np.abs(self.master_sample))
@@ -507,9 +543,25 @@ class SampleEditorSynth(CustomSynth):
 
         return is_checkpoint, effect_list
 
-    def set_edit_params(self, min_sample: int, max_sample: int):
-        editing_sample = self.master_sample if self.editing_modifier_index is None else (self.fd_modifiers + self.td_modifiers)[self.editing_modifier_index].value_buffer.values
-        self.edit_min_sample, self.edit_max_sample = max(min(min_sample, len(editing_sample)), 0), max(min(max_sample, len(editing_sample)), 0)
+    def set_edit_mask(self, modifier_idx: Optional[int], mask: Optional[np.ndarray], feather_radius: float):
+        if modifier_idx is None:
+            self.master_sample_edit_mask = (None if mask is None else boolean_mask_feather(mask, feather_radius))
+        else:
+            self.modifier_sample_edit_masks[modifier_idx] = (None if mask is None else boolean_mask_feather(mask, feather_radius))
+
+        editing_sample = self.master_sample if modifier_idx is None else (self.fd_modifiers + self.td_modifiers)[modifier_idx].value_buffer.values
+        if mask is None:
+            self.edit_min_sample, self.edit_max_sample = 0, editing_sample.shape[0]
+        else:
+            nz_elems = np.nonzero(mask)[0]
+            if len(nz_elems) >= 1:
+                self.edit_min_sample, self.edit_max_sample = nz_elems[0].item(), nz_elems[-1].item() + 1
+            else:
+                self.edit_min_sample, self.edit_max_sample = 0, editing_sample.shape[0]
+
+    # def set_edit_params(self, min_sample: int, max_sample: int):
+    #     editing_sample = self.master_sample if self.editing_modifier_index is None else (self.fd_modifiers + self.td_modifiers)[self.editing_modifier_index].value_buffer.values
+    #     self.edit_min_sample, self.edit_max_sample = max(min(min_sample, len(editing_sample)), 0), max(min(max_sample, len(editing_sample)), 0)
     
     def set_master_sample(self, new_sample: np.ndarray, new_num_wavelengths: int):
         self.master_sample_wavelengths = new_num_wavelengths
@@ -677,10 +729,10 @@ if __name__ == '__main__':
                         setattr(effects_by_type[effect_name], setting_key, setting_value)
 
                 editor_ui.load_project_data(new_folder, proj_manager.settings.snapshots, proj_manager.settings.effect_setting_values)
-            elif event[0] == sample_editor_native_ui.OutgoingMessageType.SET_EDIT_WINDOW:
-                _, (new_lbound, new_hbound) = event
+            elif event[0] == sample_editor_native_ui.OutgoingMessageType.SET_EDIT_SAMPLES:
+                _, modifier_idx, sample_mask = event
                 print(event)
-                synth.set_edit_params(new_lbound, new_hbound)
+                synth.set_edit_mask(modifier_idx, sample_mask, (50.0 if proj_manager.settings.edit_region_feather_size is None else proj_manager.settings.edit_region_feather_size))
             elif event[0] == sample_editor_native_ui.OutgoingMessageType.SET_LOOP_REGIONS:
                 _, new_loop_tree = event
                 new_loop_tree: LoopedRegion
