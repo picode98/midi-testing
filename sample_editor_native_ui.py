@@ -99,17 +99,37 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
                 'x/y fixes axis, CTRL fixes aspect',
                 'move', 'pan'),
             ('Zoom', 'Zoom to rectangle\nx/y fixes axis', 'zoom_to_rect', 'zoom'),
-            ('Select', 'Select points to edit', 'zoom_to_rect', 'select'),
+            # ('Select', 'Select points to edit', 'zoom_to_rect', 'select'),
             # ('Subplots', 'Configure subplots', 'subplots', 'configure_subplots')
         )
 
         def __init__(self, canvas, coordinates=True, *, style=wx.TB_BOTTOM):
             super().__init__(canvas, coordinates, style=style)
+
+            self._feather_size_textbox = wx.SpinCtrlDouble(self, wx.ID_ANY, min=0.0, max=100.0, inc=0.1, initial=50.0)
+            self._feather_size_textbox.Show(False)
+
+            self.wx_ids['Select'] = \
+                self.InsertTool(
+                    pos=len(self.toolitems),
+                    toolId=-1,
+                    bitmap=self._icon("zoom_to_rect.svg"),
+                    bmpDisabled=wx.NullBitmap,
+                    label='Select', shortHelp='Select points to edit',
+                    kind=wx.ITEM_CHECK
+                ).Id
+            self.Bind(wx.EVT_TOOL, self.select,
+                      id=self.wx_ids['Select'])
+
+            self.InsertControl(len(self.toolitems) + 1, self._feather_size_textbox)
+
             self.home_xlim = None
             self.home_ylim = None
 
             self._select_info = None
             self._selection_masks = None
+
+            self.Realize()
 
         def home(self, *args) -> None:
             if self.home_xlim is not None and self.home_ylim is not None:
@@ -138,6 +158,16 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
                 elif event.name == "button_release_event":
                     self.release_select(event)
 
+        def _update_buttons_checked(self):
+            if "Pan" in self.wx_ids:
+                self.ToggleTool(self.wx_ids["Pan"], hasattr(self.mode, 'name') and self.mode.name == "PAN")
+            if "Zoom" in self.wx_ids:
+                self.ToggleTool(self.wx_ids["Zoom"], hasattr(self.mode, 'name') and self.mode.name == "ZOOM")
+
+            self.ToggleTool(self.wx_ids["Select"], self.mode == SampleEditorToolbar.SELECT)
+
+            self._feather_size_textbox.Show(self.mode == SampleEditorToolbar.SELECT)
+
         def select(self, *args):
             if not self.canvas.widgetlock.available(self):
                 self.set_message("select unavailable")
@@ -151,6 +181,8 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
                 self.canvas.widgetlock(self)
             for a in self.canvas.figure.get_axes():
                 a.set_navigate_mode('SELECT' if self.mode == SampleEditorToolbar.SELECT else None)
+
+            self._update_buttons_checked()
 
         def press_select(self, event):
             """Callback for mouse button press in zoom to rect mode."""
@@ -242,7 +274,8 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
 
             combined_x_data, combined_y_data = self.draw_selection(axes)
 
-            wx.PostEvent(self.GetEventHandler(), GraphSelectionEvent(x_bounds=x_bounds, y_bounds=y_bounds, masks=self._selection_masks, x_data=combined_x_data, y_data=combined_y_data))
+            wx.PostEvent(self.GetEventHandler(), GraphSelectionEvent(x_bounds=x_bounds, y_bounds=y_bounds, masks=self._selection_masks, x_data=combined_x_data, y_data=combined_y_data,
+                                                                     feather_size=(None if self._feather_size_textbox.GetTextValue() == '' else self._feather_size_textbox.GetValue())))
 
     class SVGButton(wx.Button):
         def __init__(self, parent: wx.Window, id: int, label: str, svg_filepath: pathlib.Path) -> None:
@@ -431,7 +464,7 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
             self.history_view.Bind(EVT_ACTIVE_ITEM_CHANGED, self._on_sample_history_selection)
 
             self.active_wave_graph.mpl_connect("key_press_event", key_press_handler)
-            self.active_wave_graph.Bind(EVT_AXES_MOVED, self._on_active_plot_moved)
+            # self.active_wave_graph.Bind(EVT_AXES_MOVED, self._on_active_plot_moved)
 
             self.sample_view_sizer = wx.BoxSizer(orient=wx.VERTICAL)
             self.sample_view_sizer.Add(self.active_wave_graph, wx.SizerFlags(proportion=1).Expand())
@@ -779,10 +812,10 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
             for i, modifier in enumerate(this_sample.fd_modifiers + this_sample.td_modifiers):
                 self._plot_modifier_sample(type(modifier).__name__, i, modifier.value_buffer.values, 44100)
 
-        def _on_active_plot_moved(self, event):
-            new_x_bound_min, new_x_bound_max = self.wave_axes.get_xbound()
-            new_x_bounds = (int(round(new_x_bound_min)), int(round(new_x_bound_max)))
-            ui_process_send_queue.put_nowait((OutgoingMessageType.SET_EDIT_WINDOW, new_x_bounds))
+        # def _on_active_plot_moved(self, event):
+        #     new_x_bound_min, new_x_bound_max = self.wave_axes.get_xbound()
+        #     new_x_bounds = (int(round(new_x_bound_min)), int(round(new_x_bound_max)))
+        #     ui_process_send_queue.put_nowait((OutgoingMessageType.SET_EDIT_WINDOW, new_x_bounds))
 
         def _on_tree_view_loop_select(self, event):
             if self.loop_tree_view.Selection != wx.dataview.NullDataViewItem:
@@ -843,7 +876,7 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
 
         def _on_sample_selection_changed(self, event: 'GraphSelectionEvent', modifier_idx: Optional[int]):
             print(f'Sample selection for modifier {modifier_idx}: {event}')
-            ui_process_send_queue.put_nowait((OutgoingMessageType.SET_EDIT_SAMPLES, modifier_idx, (event.masks[0] if len(event.x_data) >= 1 else None)))
+            ui_process_send_queue.put_nowait((OutgoingMessageType.SET_EDIT_SAMPLES, modifier_idx, (event.masks[0] if len(event.x_data) >= 1 else None), event.feather_size))
 
         def _on_recording_state_update(self, recording_active: bool, recording_paused: bool, elapsed_time: Optional[float]):
             if recording_active:

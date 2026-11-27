@@ -59,6 +59,10 @@ def square_waveform(num_wavelengths: float, num_samples: int, duty_cycle: float)
 def boolean_mask_feather(data: np.ndarray, radius: float):
     add_mask = data
     int_result = data.astype(np.int64)
+
+    if radius == 0.0:
+        return int_result
+
     num_iter = int(radius)
     for _ in range(num_iter):
         add_mask = add_mask & np.roll(add_mask, (-1,)) & np.roll(add_mask, (1,))
@@ -390,7 +394,6 @@ class MixWithSquareWaveEffect(MixWithStaticSampleEffect):
 @dataclasses.dataclass
 class SampleEditorProjectSettings(dataclasses_json.DataClassJsonMixin):
     enable_auto_loop_regions: Optional[bool] = None
-    edit_region_feather_size: Optional[float] = None
 
     snapshots: List[SampleEditorSnapshot] = dataclasses.field(default_factory=lambda: [])
     effect_setting_values: Dict[str, Dict[str, int | float | str]] = dataclasses.field(default_factory=lambda: dict())
@@ -730,9 +733,9 @@ if __name__ == '__main__':
 
                 editor_ui.load_project_data(new_folder, proj_manager.settings.snapshots, proj_manager.settings.effect_setting_values)
             elif event[0] == sample_editor_native_ui.OutgoingMessageType.SET_EDIT_SAMPLES:
-                _, modifier_idx, sample_mask = event
+                _, modifier_idx, sample_mask, feather_size = event
                 print(event)
-                synth.set_edit_mask(modifier_idx, sample_mask, (50.0 if proj_manager.settings.edit_region_feather_size is None else proj_manager.settings.edit_region_feather_size))
+                synth.set_edit_mask(modifier_idx, sample_mask, feather_size)
             elif event[0] == sample_editor_native_ui.OutgoingMessageType.SET_LOOP_REGIONS:
                 _, new_loop_tree = event
                 new_loop_tree: LoopedRegion
