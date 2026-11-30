@@ -508,9 +508,24 @@ class SampleEditorSynth(CustomSynth):
                 osc.fade_rate = 5.0
 
     def update_output(self):
+        self.apply_effects(self.current_effects.values())
+        super().update_output()
+
+        is_checkpoint = self.applying_effects and len(self.current_effects) == 0
+        self.applying_effects = len(self.current_effects) > 0
+
+        if is_checkpoint:
+            effect_list = self.effects_since_last_checkpoint
+            self.effects_since_last_checkpoint = []
+        else:
+            effect_list = None
+
+        return is_checkpoint, effect_list
+
+    def apply_effects(self, effects: Iterable[Tuple[SampleEffect, float]]):
         editing_sample = self.master_sample if self.editing_modifier_index is None else (self.fd_modifiers + self.td_modifiers)[self.editing_modifier_index].value_buffer.values
         editing_mask = self.master_sample_edit_mask if self.editing_modifier_index is None else self.modifier_sample_edit_masks[self.editing_modifier_index]
-        for effect, magnitude in self.current_effects.values():
+        for effect, magnitude in effects:
             # if self.effect_feather_size is not None and (self.edit_min_sample > 0 or self.edit_max_sample < len(editing_sample)):
             #     begin_slice = slice(self.edit_min_sample, self.edit_min_sample + self.effect_feather_size)
             #     end_slice = slice(self.edit_max_sample - self.effect_feather_size, self.edit_max_sample)
@@ -532,19 +547,6 @@ class SampleEditorSynth(CustomSynth):
             max_val = np.max(np.abs(self.master_sample))
             if max_val > 1.0:
                 self.master_sample /= max_val
-
-        super().update_output()
-
-        is_checkpoint = self.applying_effects and len(self.current_effects) == 0
-        self.applying_effects = len(self.current_effects) > 0
-
-        if is_checkpoint:
-            effect_list = self.effects_since_last_checkpoint
-            self.effects_since_last_checkpoint = []
-        else:
-            effect_list = None
-
-        return is_checkpoint, effect_list
 
     def set_edit_mask(self, modifier_idx: Optional[int], mask: Optional[np.ndarray], feather_radius: float):
         if modifier_idx is None:
@@ -637,6 +639,18 @@ class SampleEditorSynth(CustomSynth):
                                         ((sample_range[1] - sample_range[0]) / self.sample_resolution) / basis_frequency, [])
                 current_region.sub_loops.append(new_region)
                 return new_region
+
+    def set_sample_from_file(self, file_path: pathlib.Path, modifier_idx: Optional[int]):
+        sample_data, sample_rate = read_wav_file(str(file_path))
+        # TODO: Resample to project sample rate
+
+        if modifier_idx is None:
+            # TODO: Prompt for or auto-determine number of wavelengths
+            self.set_master_sample(sample_data, self.master_sample_wavelengths)
+        else:
+            for osc_list in self.active_oscs.values():
+                for osc in osc_list:
+                    (osc.fd_modifiers + osc.td_modifiers)[modifier_idx].value_buffer.values = sample_data
 
 # test_region = LoopedRegion(None, None, None, [])
 # add_auto_loop_region(test_region, (10000, 20000), 1000)
@@ -767,6 +781,18 @@ if __name__ == '__main__':
                 _, modifier_idx, new_length, add_mode = event
                 sample_desc = f'Resized modifier sample from {synth.get_modifier_sample_length(modifier_idx):.2f} to {new_length:.2f} seconds with mode {add_mode}.'
                 synth.resize_modifier_sample(modifier_idx, new_length, add_mode)
+                is_checkpoint = True
+            elif event[0] == sample_editor_native_ui.OutgoingMessageType.REPLACE_SAMPLE_WITH_FILE:
+                _, sample_file_path, modifier_idx = event
+                synth.set_sample_from_file(sample_file_path, modifier_idx)
+                sample_desc = f'Replaced {"the primary sample" if modifier_idx is None else "a modifier sample"} with {sample_file_path.name}.'
+                is_checkpoint = True
+            elif event[0] == sample_editor_native_ui.OutgoingMessageType.APPLY_EFFECT_IMMEDIATE:
+                _, effect_name, magnitude, steps = event
+                for _ in range(steps):
+                    synth.apply_effects([(effects_by_type[effect_name], magnitude)])
+
+                sample_desc = f'Applied {effect_name} for {steps} steps with magnitude {magnitude:.2f}.'
                 is_checkpoint = True
             elif event[0] == sample_editor_native_ui.OutgoingMessageType.RECORD_START:
                 _, record_path = event

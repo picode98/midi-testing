@@ -29,6 +29,8 @@ class OutgoingMessageType(StrEnum):
     SET_ACTIVE_MODIFIER = 'set_active_modifier'
     SET_SAMPLE_SIZE = 'set_sample_size'
     SET_MODIFIER_SAMPLE_SIZE = 'set_modifier_sample_size'
+    REPLACE_SAMPLE_WITH_FILE = 'replace_sample_with_file'
+    APPLY_EFFECT_IMMEDIATE = 'apply_effect_immediate'
     RECORD_START = 'record_start'
     RECORD_PAUSE = 'record_pause'
     RECORD_CONTINUE = 'record_continue'
@@ -399,6 +401,27 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
             self.result_add_mode = (SampleExtendMode.ADD_SINE_WAVE if self.fill_option_sine_button.GetValue() else (SampleExtendMode.ADD_SILENCE if self.fill_option_silence_button.GetValue() else SampleExtendMode.ADD_LOOP))
             self.EndModal(wx.ID_OK)
 
+    class WindowDropTarget(wx.FileDropTarget):
+        def __init__(self, app: 'SampleEditorNativeUIApplication'):
+            super().__init__()
+            self._app = app
+
+        def OnDropFiles(self, x: int, y: int, filenames: List[str]) -> bool:
+            if len(filenames) >= 2:
+                return False
+            else:
+                drop_path = pathlib.Path(filenames[0])
+                if drop_path.is_dir():
+                    ui_process_send_queue.put_nowait((OutgoingMessageType.SET_PROJECT_FOLDER, drop_path))
+                    return True
+                elif drop_path.name.endswith('.wav'):
+                    page_idx = self._app.sample_view_page_container.GetSelection()
+                    ui_process_send_queue.put_nowait((OutgoingMessageType.REPLACE_SAMPLE_WITH_FILE, drop_path, (page_idx - 1 if page_idx >= 1 else None)))
+                    return True
+                else:
+                    return False
+
+
     # class EditLoopRegionDialog(wx.Dialog):
     #     def __init__(self, parent, current_wavelengths: int):
     #         super().__init__(parent, wx.ID_ANY, title='Modify Wavelengths')
@@ -429,6 +452,8 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
             self.main_window.Bind(wx.EVT_MENU, lambda _: self._redo_snapshot(), self.window_edit_menu.Append(-1, item='Redo (Use Next Snapshot)\tCtrl+Y'))
             self.window_menu.Append(self.window_edit_menu, 'Edit')
             self.main_window.SetMenuBar(self.window_menu)
+
+            self.main_window.SetDropTarget(WindowDropTarget(self))
 
             self.sample_view_page_container = wx.Notebook(self.main_window, wx.ID_ANY)
             self.sample_view_page_container.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_sample_view_page_changed)
@@ -487,7 +512,7 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
 
                 self.effect_setting_controls[effect_name] = dict()
                 for setting_key, setting in sorted(effect_settings.items(), key=lambda x: x[1].setting_name):
-                    new_page_form_sizer.Add(wx.StaticText(new_page, wx.ID_ANY, setting.setting_name))
+                    new_page_form_sizer.Add(wx.StaticText(new_page, wx.ID_ANY, setting.setting_name), wx.SizerFlags().CenterVertical())
                     if setting.data_type == int:
                         text_input = wx.SpinCtrl(new_page, wx.ID_ANY, min=(1 - 2 ** 31 if setting.range_min is None else setting.range_min),
                                                  max=(2 ** 31 if setting.range_max is None else setting.range_max))
@@ -498,10 +523,29 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
                         text_input = wx.TextCtrl(new_page, wx.ID_ANY)
 
                     text_input.Bind(wx.EVT_TEXT, lambda event, input_ctl=text_input, effect_name=effect_name, setting_key=setting_key: self._on_effect_setting_changed(input_ctl, effect_name, setting_key))
-                    new_page_form_sizer.Add(text_input)
+                    new_page_form_sizer.Add(text_input, wx.SizerFlags().CenterVertical())
                     self.effect_setting_controls[effect_name][setting_key] = text_input
 
                 new_page_sizer.Add(new_page_form_sizer, wx.SizerFlags().Border(wx.ALL, 5))
+                new_page_sizer.Add(wx.StaticLine(new_page, wx.ID_ANY), wx.SizerFlags().Expand())
+
+                magnitude_text_box = wx.SpinCtrlDouble(new_page, wx.ID_ANY, min=0.0, max=1.0, inc=0.01, initial=1.0)
+                steps_text_box = wx.SpinCtrl(new_page, wx.ID_ANY, min=1, max=9999, initial=100)
+                apply_button = wx.Button(new_page, wx.ID_ANY, label='Apply effect')
+
+                def _on_apply_button_click(event, effect_name=effect_name, magnitude_text_box=magnitude_text_box, steps_text_box=steps_text_box):
+                    self._apply_effect_immediate(effect_name, magnitude_text_box.GetValue(), steps_text_box.GetValue())
+
+                apply_button.Bind(wx.EVT_BUTTON, _on_apply_button_click)
+
+                immediate_apply_form_sizer = wx.GridBagSizer(5, 5)
+                immediate_apply_form_sizer.Add(wx.StaticText(new_page, wx.ID_ANY, label='Magnitude (key-press velocity):'), pos=(0, 0), flag=wx.ALIGN_CENTER_VERTICAL)
+                immediate_apply_form_sizer.Add(magnitude_text_box, pos=(0, 1), flag=wx.ALIGN_CENTER_VERTICAL)
+                immediate_apply_form_sizer.Add(wx.StaticText(new_page, wx.ID_ANY, label='Steps (number of iterations):'), pos=(1, 0), flag=wx.ALIGN_CENTER_VERTICAL)
+                immediate_apply_form_sizer.Add(steps_text_box, pos=(1, 1), flag=wx.ALIGN_CENTER_VERTICAL)
+                immediate_apply_form_sizer.Add(apply_button, pos=(0, 2), span=(2, 1), flag=wx.ALIGN_CENTER_VERTICAL)
+                new_page_sizer.Add(immediate_apply_form_sizer, wx.SizerFlags().Center().Border(wx.ALL, 5))
+
                 new_page.SetSizerAndFit(new_page_sizer)
                 self.effect_settings_container.AddPage(new_page, effect_name)
                 self.effect_page_indices[effect_name] = idx
@@ -735,6 +779,9 @@ def _visualization_worker(ui_process_send_queue: multiprocessing.Queue, ui_proce
             wave_toolbar.home_ylim = (np.min(values), np.max(values))
             wave_toolbar.draw_selection(axes)
             canvas.draw()
+
+        def _apply_effect_immediate(self, effect_name: str, magnitude: float, steps: int):
+            ui_process_send_queue.put_nowait((OutgoingMessageType.APPLY_EFFECT_IMMEDIATE, effect_name, magnitude, steps))
 
         def _on_project_load(self, project_path: Optional[pathlib.Path], project_samples: List[SampleEditorSnapshot], project_effect_settings: Dict[str, Dict[str, int | float | str]]):
             self.project_path = project_path
